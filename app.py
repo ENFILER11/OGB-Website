@@ -1,475 +1,792 @@
-from flask import Flask, render_template_string, url_for
-from pathlib import Path
+
 import os
-import json
+import secrets
 import time
-from urllib.request import Request, urlopen
+import hmac
+
+from datetime import timedelta
+from functools import wraps
+
+from flask import (
+    Flask,
+    render_template_string,
+    request,
+    redirect,
+    url_for,
+    session,
+    abort,
+)
+from werkzeug.security import check_password_hash
+
+
+# ============================================================
+# OGB WEBSITE 3.0
+# NEON PURPLE + BLACK
+# ============================================================
 
 app = Flask(__name__)
 
-# ==========================================
-# OGB CORE - OG BRO SERVER WEBSITE
-# ==========================================
+app.secret_key = os.getenv("OGB_SECRET_KEY") or secrets.token_hex(32)
 
-BASE_DIR = Path(__file__).resolve().parent
-IMAGE_DIR = BASE_DIR / "static" / "images"
-
-SERVER_INVITE = "https://discord.gg/57pywv2JPW"
-BOT_INVITE = SERVER_INVITE  # bot button opens your server
-
-# ------------------------------------------
-# EDIT THESE: rules and roles shown on the site
-# ------------------------------------------
-
-RULES = [
-    ("🤝", "Respect everyone", "No insults, harassment or hate. Treat every member like a bro."),
-    ("🚫", "No spam or ads", "No spam, self-promo or unwanted invite links."),
-    ("🔞", "Keep it clean", "No NSFW or disturbing content anywhere in the server."),
-    ("🎮", "Play fair", "No cheating, hacking or toxic behavior in matches."),
-    ("🔊", "Voice etiquette", "No mic spam, ear-rape or soundboard abuse."),
-    ("🛡️", "Follow the staff", "Listen to staff decisions. Questions? Ask politely."),
-]
-
-ROLES = [
-    ("🔥", "4v4 Player", "For 4v4 matches"),
-    ("⚔️", "1v1 Player", "For 1v1 matches"),
-    ("💻", "PC Player", "Plays on PC"),
-    ("📱", "Mobile Player", "Plays on mobile"),
-    ("🎤", "Singer", "For the singers of the server"),
-]
-
-# ------------------------------------------
-# Live server stats (cached for 5 minutes)
-# ------------------------------------------
-
-_stats_cache = {"time": 0, "data": None}
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.getenv("COOKIE_SECURE", "true").lower() == "true",
+    PERMANENT_SESSION_LIFETIME=timedelta(minutes=30),
+)
 
 
-def get_stats():
+# ============================================================
+# WEBSITE SETTINGS
+# ============================================================
+
+SERVER_NAME = "OG BRO SERVER"
+WEBSITE_NAME = "OGB WEBSITE"
+
+SERVER_INVITE = os.getenv("SERVER_INVITE", "#")
+BOT_INVITE = os.getenv("BOT_INVITE", "#")
+CONTACT_EMAIL = os.getenv("CONTACT_EMAIL", "contact@example.com")
+
+
+# ============================================================
+# DASHBOARD ACCOUNTS
+# ============================================================
+
+ACCOUNTS = {
+    "enfiler yt": {
+        "display": "ENFILER YT",
+        "role": "Owner",
+        "password_hash": os.getenv("OGB_OWNER_HASH", ""),
+    },
+    "ogb x light": {
+        "display": "OGB X LIGHT",
+        "role": "Co-founder",
+        "password_hash": os.getenv("OGB_COFOUNDER_HASH", ""),
+    },
+}
+
+
+# ============================================================
+# LOGIN SECURITY
+# ============================================================
+
+LOGIN_ATTEMPTS = {}
+
+MAX_ATTEMPTS = 5
+LOCK_TIME = 300
+
+
+def get_client_ip():
+    return request.remote_addr or "unknown"
+
+
+def is_rate_limited(ip):
     now = time.time()
-    if now - _stats_cache["time"] < 300:
-        return _stats_cache["data"]
 
-    data = None
-    try:
-        code = SERVER_INVITE.rstrip("/").split("/")[-1]
-        url = f"https://discord.com/api/v10/invites/{code}?with_counts=true"
-        req = Request(url, headers={"User-Agent": "OGBCoreSite/1.0"})
-        with urlopen(req, timeout=5) as resp:
-            info = json.load(resp)
-        members = info.get("approximate_member_count")
-        online = info.get("approximate_presence_count")
-        if members is not None:
-            data = {"members": members, "online": online}
-    except Exception:
-        data = None
+    attempts = LOGIN_ATTEMPTS.get(ip, [])
 
-    _stats_cache["time"] = now
-    _stats_cache["data"] = data
-    return data
+    attempts = [
+        timestamp
+        for timestamp in attempts
+        if now - timestamp < LOCK_TIME
+    ]
+
+    LOGIN_ATTEMPTS[ip] = attempts
+
+    return len(attempts) >= MAX_ATTEMPTS
 
 
-HTML = r"""
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>OGB CORE | OG BRO SERVER</title>
-<meta name="description" content="OGB CORE - The heart of OG BRO SERVER.">
+def record_failed_login(ip):
+    LOGIN_ATTEMPTS.setdefault(ip, []).append(time.time())
+
+
+def get_csrf_token():
+    if "csrf_token" not in session:
+        session["csrf_token"] = secrets.token_urlsafe(32)
+
+    return session["csrf_token"]
+
+
+def check_csrf():
+    submitted = request.form.get("csrf_token", "")
+    saved = session.get("csrf_token", "")
+
+    if not saved or not submitted:
+        abort(403)
+
+    if not hmac.compare_digest(saved, submitted):
+        abort(403)
+
+
+def dashboard_required(function):
+    @wraps(function)
+    def wrapper(*args, **kwargs):
+        if not session.get("dashboard_user"):
+            return redirect(url_for("dashboard_login"))
+
+        return function(*args, **kwargs)
+
+    return wrapper
+
+
+# ============================================================
+# GLOBAL SECURITY HEADERS
+# ============================================================
+
+@app.after_request
+def security_headers(response):
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Cache-Control"] = "no-store"
+
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self' https: data:; "
+        "style-src 'self' 'unsafe-inline' https:; "
+        "script-src 'self' 'unsafe-inline' https:; "
+        "img-src 'self' https: data:; "
+        "frame-ancestors 'none';"
+    )
+
+    return response
+
+
+# ============================================================
+# WEBSITE DESIGN
+# ============================================================
+
+BASE_STYLE = """
 <style>
-*{margin:0;padding:0;box-sizing:border-box}
-html{scroll-behavior:smooth}
-body{font-family:Arial,Helvetica,sans-serif;background:#080510;color:#fff;line-height:1.6}
-a{color:inherit;text-decoration:none}
-.container{width:90%;max-width:1200px;margin:auto}
+@import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@400;500;600;700;800&family=Inter:wght@400;500;600;700;800&display=swap');
 
-nav{position:sticky;top:0;z-index:1000;background:rgba(10,5,25,.96);border-bottom:1px solid #39205e;backdrop-filter:blur(12px)}
-.nav-inner{display:flex;justify-content:space-between;align-items:center;gap:20px;padding:18px 0}
-.logo{font-size:24px;font-weight:900;color:#c084fc;text-shadow:0 0 15px #8b5cf6;white-space:nowrap}
-.nav-links{display:flex;flex-wrap:wrap;gap:18px;font-size:14px}
-.nav-links a{color:#ddd6fe;transition:.2s}
-.nav-links a:hover{color:#c084fc}
+:root {
+    --purple: #a855f7;
+    --purple2: #7c3aed;
+    --dark: #08060d;
+    --card: #15101f;
+    --text: #f5f0ff;
+    --muted: #a69ab8;
+    --border: rgba(168,85,247,.25);
+}
 
-.btn{display:inline-block;padding:13px 22px;border-radius:12px;font-weight:bold;text-align:center;border:1px solid #a855f7;background:linear-gradient(135deg,#7c3aed,#9333ea);color:#fff;transition:.2s;cursor:pointer}
-.btn:hover{transform:translateY(-3px);box-shadow:0 0 25px #7c3aed80}
-.btn-outline{background:transparent;border:1px solid #8b5cf6}
-.btn-free{background:linear-gradient(135deg,#6d28d9,#a855f7);border:none}
+* {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+}
 
-.hero{min-height:580px;display:flex;align-items:center;text-align:center;padding:70px 0;background:radial-gradient(circle at 50% 30%,#4c1d9580,transparent 60%),#080510}
-.hero h1{font-size:clamp(42px,8vw,85px);line-height:1.1;margin-bottom:20px;text-shadow:0 0 30px #8b5cf6}
-.hero h1 span{color:#c084fc}
-.hero p{color:#ddd6fe;font-size:18px;max-width:700px;margin:0 auto 25px}
-.hero-buttons{display:flex;justify-content:center;flex-wrap:wrap;gap:14px;margin-top:25px}
-.hero-banner{width:100%;max-width:1000px;max-height:350px;object-fit:cover;border-radius:20px;margin-bottom:35px;border:1px solid #7c3aed;box-shadow:0 0 35px #7c3aed40}
+body {
+    background: var(--dark);
+    color: var(--text);
+    font-family: Inter, sans-serif;
+    min-height: 100vh;
+}
 
-.stats{display:flex;justify-content:center;flex-wrap:wrap;gap:12px;margin:0 auto 25px}
-.stat{display:inline-flex;align-items:center;gap:8px;padding:8px 18px;border-radius:30px;background:#160b2c;border:1px solid #6d28d9;color:#e9d5ff;font-weight:bold;font-size:15px}
-.dot{width:10px;height:10px;border-radius:50%;background:#22c55e;box-shadow:0 0 10px #22c55e}
-.dot-purple{background:#a855f7;box-shadow:0 0 10px #a855f7}
+a {
+    color: inherit;
+    text-decoration: none;
+}
 
-section{padding:80px 0}
-.section-title{text-align:center;font-size:clamp(30px,5vw,45px);margin-bottom:15px;color:#c084fc}
-.section-subtitle{text-align:center;color:#bdb4d8;max-width:700px;margin:0 auto 40px}
-.section-dark{background:#10091d}
+nav {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 22px 8%;
+    border-bottom: 1px solid var(--border);
+    background: rgba(8,6,13,.95);
+}
 
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:22px}
-.card{background:linear-gradient(145deg,#1a1030,#10091d);border:1px solid #39205e;border-radius:18px;padding:25px;transition:.25s}
-.card:hover{transform:translateY(-5px);border-color:#a855f7;box-shadow:0 0 25px #7c3aed25}
-.card h3{color:#d8b4fe;margin-bottom:12px;font-size:21px}
-.card p{color:#c4b5fd}
-.card-icon{font-size:32px;margin-bottom:12px}
+.logo {
+    font-family: Orbitron, sans-serif;
+    font-weight: 800;
+    font-size: 22px;
+    color: var(--purple);
+    letter-spacing: 2px;
+}
 
-.command{background:#080510;border:1px solid #39205e;border-radius:10px;padding:12px 15px;margin-top:10px;color:#d8b4fe;font-family:monospace;overflow-wrap:anywhere}
+.nav-links {
+    display: flex;
+    gap: 25px;
+    align-items: center;
+    flex-wrap: wrap;
+}
 
-.rule-num{display:inline-block;min-width:32px;height:32px;line-height:32px;text-align:center;border-radius:50%;background:#6d28d9;color:#fff;font-weight:bold;font-size:14px;margin-right:8px}
+.nav-links a {
+    color: var(--muted);
+    font-size: 14px;
+}
 
-.role-chip{display:inline-block;padding:3px 12px;border-radius:30px;background:#2a1457;border:1px solid #6d28d9;color:#e9d5ff;font-size:13px;margin-top:6px}
+.nav-links a:hover {
+    color: white;
+}
 
-.showcase{text-align:center;background:radial-gradient(circle at center,#4c1d9540,transparent 65%)}
-.showcase-box{max-width:850px;margin:auto;padding:35px;border:1px solid #6d28d9;border-radius:20px;background:#160b2c}
+.btn {
+    display: inline-block;
+    background: linear-gradient(135deg, #9333ea, #6d28d9);
+    padding: 13px 22px;
+    border-radius: 9px;
+    color: white;
+    font-weight: 700;
+    border: 0;
+    cursor: pointer;
+}
 
-.gallery{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:18px}
-.gallery img{width:100%;height:220px;object-fit:cover;border-radius:15px;border:1px solid #39205e;transition:.2s}
-.gallery img:hover{transform:scale(1.03);border-color:#a855f7}
-.tour{grid-template-columns:repeat(auto-fit,minmax(280px,1fr))}
-.tour img{height:auto;max-height:520px;object-fit:contain;background:#05030a}
+.btn:hover {
+    filter: brightness(1.15);
+}
 
-.free-service{background:radial-gradient(circle at top,#581c8750,transparent 70%),#10091d}
-.free-label{display:inline-block;background:#6d28d9;color:#fff;padding:7px 16px;border-radius:30px;font-weight:bold;margin-bottom:20px}
-.service-box{max-width:900px;margin:auto;text-align:center;padding:40px 25px;border:1px solid #7c3aed;border-radius:22px;background:#160b2c;box-shadow:0 0 35px #7c3aed20}
-.service-box h2{font-size:clamp(30px,5vw,48px);color:#d8b4fe;margin-bottom:15px}
-.service-box p{color:#ddd6fe;margin-bottom:20px}
-.service-list{list-style:none;margin:25px 0;color:#e9d5ff}
-.service-list li{margin:10px 0}
+.container {
+    width: 84%;
+    max-width: 1150px;
+    margin: auto;
+}
 
-.contact{text-align:center;background:#080510}
-.contact p{color:#c4b5fd;margin:15px 0 25px}
+.hero {
+    text-align: center;
+    padding: 115px 15px 100px;
+    background:
+        radial-gradient(ellipse at 50% 20%, rgba(126,34,206,.25), transparent 60%);
+}
 
-.dashboard-hero{text-align:center;padding:70px 0;background:#10091d}
-.dashboard-hero h1{color:#c084fc;font-size:45px}
+.hero h1 {
+    font-family: Orbitron, sans-serif;
+    font-size: clamp(35px, 7vw, 65px);
+    line-height: 1.2;
+    margin-bottom: 22px;
+}
 
-footer{background:#05030a;border-top:1px solid #39205e;padding:30px 0;text-align:center;color:#a78bfa;font-size:14px}
-footer p{margin:5px 0}
+.hero h1 span {
+    color: var(--purple);
+}
 
-@media (max-width:700px){
-.nav-inner{flex-direction:column;gap:12px}
-.nav-links{justify-content:center;gap:12px;font-size:13px}
-.hero{min-height:auto;padding:50px 0}
-section{padding:55px 0}
-.hero p{font-size:16px}
-.showcase-box{padding:25px 18px}
-.service-box{padding:30px 18px}
-.btn{width:100%}
-.hero-buttons{flex-direction:column}
+.hero p {
+    color: var(--muted);
+    max-width: 650px;
+    margin: 0 auto 30px;
+    line-height: 1.8;
+}
+
+.section {
+    padding: 70px 0;
+}
+
+.section-title {
+    text-align: center;
+    font-family: Orbitron, sans-serif;
+    font-size: 27px;
+    margin-bottom: 35px;
+}
+
+.grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 20px;
+}
+
+.card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 15px;
+    padding: 25px;
+    transition: .2s;
+}
+
+.card:hover {
+    transform: translateY(-4px);
+    border-color: var(--purple);
+}
+
+.card h3 {
+    color: var(--purple);
+    margin-bottom: 12px;
+}
+
+.card p {
+    color: var(--muted);
+    line-height: 1.7;
+    font-size: 14px;
+}
+
+.center {
+    text-align: center;
+}
+
+footer {
+    padding: 30px 8%;
+    text-align: center;
+    border-top: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 13px;
+}
+
+.form-card {
+    width: 92%;
+    max-width: 440px;
+    margin: 90px auto;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    padding: 32px;
+    box-shadow: 0 0 35px rgba(126,34,206,.12);
+}
+
+.form-card h1 {
+    font-family: Orbitron, sans-serif;
+    color: var(--purple);
+    margin-bottom: 12px;
+    font-size: 24px;
+}
+
+.form-card p {
+    color: var(--muted);
+    margin-bottom: 25px;
+    line-height: 1.6;
+}
+
+input {
+    width: 100%;
+    padding: 14px;
+    margin: 9px 0 18px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: #09070e;
+    color: white;
+    outline: none;
+}
+
+input:focus {
+    border-color: var(--purple);
+}
+
+label {
+    color: var(--muted);
+    font-size: 13px;
+}
+
+.form-card button {
+    width: 100%;
+}
+
+.error {
+    background: rgba(239,68,68,.12);
+    border: 1px solid rgba(239,68,68,.3);
+    color: #fca5a5;
+    padding: 12px;
+    border-radius: 8px;
+    margin-bottom: 18px;
+    font-size: 13px;
+}
+
+.stat {
+    font-size: 27px;
+    font-weight: 800;
+    color: var(--purple);
+    margin-top: 12px;
+}
+
+.top-space {
+    padding-top: 50px;
+}
+
+@media(max-width:700px) {
+    nav {
+        flex-direction: column;
+        gap: 18px;
+    }
+
+    .nav-links {
+        justify-content: center;
+        gap: 15px;
+    }
+
+    .container {
+        width: 90%;
+    }
+
+    .hero {
+        padding-top: 75px;
+    }
 }
 </style>
+"""
+
+
+# ============================================================
+# PUBLIC HOMEPAGE
+# ============================================================
+
+HOME_PAGE = """
+<!DOCTYPE html>
+<html>
+<head>
+    <title>OGB WEBSITE | OG BRO SERVER</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="description" content="Welcome to OG BRO SERVER. Gaming, community and more.">
+    {{ style|safe }}
 </head>
 <body>
 
 <nav>
-<div class="container nav-inner">
-<a class="logo" href="/">OGB CORE</a>
-<div class="nav-links">
-<a href="/">Home</a>
-<a href="/#features">Features</a>
-<a href="/#commands">Commands</a>
-<a href="/#rules">Rules</a>
-<a href="/#roles">Roles</a>
-<a href="/#tour">Tour</a>
-<a href="/#gallery">Photos</a>
-<a href="/dashboard">Dashboard</a>
-<a href="/#contact">Contact</a>
-</div>
-</div>
+    <a class="logo" href="/">OGB</a>
+
+    <div class="nav-links">
+        <a href="#features">Features</a>
+        <a href="#commands">Commands</a>
+        <a href="#about">About</a>
+        <a href="/dashboard">Dashboard</a>
+        <a class="btn" href="{{ invite }}">Join Server</a>
+    </div>
 </nav>
 
-{% if page == "home" %}
+<section class="hero">
+    <div class="container">
+        <h1>WELCOME TO<br><span>OG BRO SERVER</span></h1>
 
-<header class="hero">
-<div class="container">
-{% if banner %}<img class="hero-banner" src="{{ banner }}" alt="OGB CORE gaming banner">{% endif %}
-<h1>OGB <span>CORE</span></h1>
-<p>The powerful Discord bot for OG BRO SERVER. Music, welcome system, XP, level roles, AFK tools and server features.</p>
+        <p>
+            Your gaming community.
+            Meet players, enjoy music, participate in events
+            and become part of the OGB family.
+        </p>
 
-{% if stats %}
-<div class="stats">
-<span class="stat"><span class="dot dot-purple"></span>{{ stats.members }} Members</span>
-{% if stats.online is not none %}
-<span class="stat"><span class="dot"></span>{{ stats.online }} Online</span>
-{% endif %}
-</div>
-{% endif %}
-
-<div class="hero-buttons">
-<a class="btn" href="{{ server_invite }}" target="_blank">Join OG BRO SERVER</a>
-{% if bot_invite_ok %}<a class="btn btn-outline" href="{{ bot_invite }}" target="_blank">Get OGB CORE</a>{% endif %}
-<a class="btn btn-outline" href="/dashboard">Open Dashboard</a>
-</div>
-</div>
-</header>
-
-<section id="features">
-<div class="container">
-<h2 class="section-title">OGB CORE Features</h2>
-<p class="section-subtitle">Powerful tools to help manage and enjoy your community.</p>
-<div class="cards">
-<div class="card"><div class="card-icon">🎵</div><h3>Music System</h3><p>Music commands and playlist features for your server.</p></div>
-<div class="card"><div class="card-icon">👋</div><h3>Welcome System</h3><p>Welcome new members and help them find their way.</p></div>
-<div class="card"><div class="card-icon">🛡️</div><h3>Server Protection</h3><p>Moderation tools to help keep your community safe.</p></div>
-<div class="card"><div class="card-icon">⭐</div><h3>XP &amp; Level Roles</h3><p>Reward active members with experience and roles.</p></div>
-<div class="card"><div class="card-icon">🎙️</div><h3>Voice Tools</h3><p>Voice channel tools and AFK features.</p></div>
-<div class="card"><div class="card-icon">⚙️</div><h3>Server Utilities</h3><p>Useful commands for your Discord community.</p></div>
-</div>
-</div>
+        <a class="btn" href="{{ invite }}">JOIN THE SERVER</a>
+        &nbsp;
+        <a class="btn" href="{{ bot_invite }}">INVITE OGB CORE</a>
+    </div>
 </section>
 
-<section id="commands" class="section-dark">
-<div class="container">
-<h2 class="section-title">Command Center</h2>
-<p class="section-subtitle">Example commands for OGB CORE. Check your bot's actual prefix and commands.</p>
-<div class="cards">
-<div class="card"><h3>General</h3>
-<div class="command">OGB help</div><div class="command">OGB ping</div><div class="command">OGB userinfo</div></div>
-<div class="card"><h3>Music</h3>
-<div class="command">OGB play</div><div class="command">OGB pause</div><div class="command">OGB resume</div><div class="command">OGB skip</div></div>
-<div class="card"><h3>Voice</h3>
-<div class="command">OGB join</div><div class="command">OGB leave</div><div class="command">OGB lock</div><div class="command">OGB unlock</div></div>
-<div class="card"><h3>Moderation</h3>
-<div class="command">OGB ban</div><div class="command">OGB kick</div><div class="command">OGB timeout</div><div class="command">OGB clear</div></div>
-</div>
-</div>
+<section class="section" id="features">
+    <div class="container">
+        <h2 class="section-title">SERVER FEATURES</h2>
+
+        <div class="grid">
+            <div class="card">
+                <h3>🛡️ Protection</h3>
+                <p>Moderation tools and server safety features.</p>
+            </div>
+
+            <div class="card">
+                <h3>🎵 Music</h3>
+                <p>Enjoy music with your friends in voice channels.</p>
+            </div>
+
+            <div class="card">
+                <h3>🎮 Gaming</h3>
+                <p>Connect with players and enjoy gaming together.</p>
+            </div>
+
+            <div class="card">
+                <h3>🏆 Levels</h3>
+                <p>Chat, earn XP and progress through server ranks.</p>
+            </div>
+        </div>
+    </div>
 </section>
 
-<section id="rules">
-<div class="container">
-<h2 class="section-title">Server Rules</h2>
-<p class="section-subtitle">Read these before you join. Stay active, respect everyone, enjoy.</p>
-<div class="cards">
-{% for icon, title, text in rules %}
-<div class="card">
-<h3><span class="rule-num">{{ loop.index }}</span>{{ icon }} {{ title }}</h3>
-<p>{{ text }}</p>
-</div>
-{% endfor %}
-</div>
-</div>
+<section class="section" id="commands">
+    <div class="container">
+        <h2 class="section-title">OGB CORE</h2>
+
+        <div class="grid">
+            <div class="card">
+                <h3>/help</h3>
+                <p>See available bot commands.</p>
+            </div>
+
+            <div class="card">
+                <h3>/play</h3>
+                <p>Play music in a voice channel.</p>
+            </div>
+
+            <div class="card">
+                <h3>/level</h3>
+                <p>Check your current XP level.</p>
+            </div>
+
+            <div class="card">
+                <h3>/serverinfo</h3>
+                <p>View server information.</p>
+            </div>
+        </div>
+    </div>
 </section>
 
-<section id="roles" class="section-dark">
-<div class="container">
-<h2 class="section-title">Pick Your Roles</h2>
-<p class="section-subtitle">Choose your roles in #get-roles after you join.</p>
-<div class="cards">
-{% for icon, title, text in roles %}
-<div class="card">
-<div class="card-icon">{{ icon }}</div>
-<h3>{{ title }}</h3>
-<p>{{ text }}</p>
-<span class="role-chip">Self-role</span>
-</div>
-{% endfor %}
-</div>
-</div>
+<section class="section" id="about">
+    <div class="container center">
+        <h2 class="section-title">ABOUT OGB</h2>
+
+        <p style="color:#a69ab8;line-height:1.8">
+            OG BRO SERVER is a community for gaming,
+            music and meeting new friends.
+            Enjoy your stay in OG BRO SERVER!
+        </p>
+    </div>
 </section>
-
-<section id="tour" class="showcase">
-<div class="container">
-<div class="showcase-box" style="max-width:1000px;">
-<h2 class="section-title">Server Tour</h2>
-<p class="section-subtitle">A look inside OG BRO SERVER: channels, welcome card and roles panel.</p>
-{% if tour_photos %}
-<div class="gallery tour">
-{% for photo in tour_photos %}
-<img src="{{ url_for('static', filename='images/' + photo) }}" alt="OG BRO SERVER tour" loading="lazy">
-{% endfor %}
-</div>
-{% else %}
-<p class="section-subtitle">Add screenshots named tour-1.png, tour-2.png... to static/images to show them here.</p>
-{% endif %}
-<div style="margin-top:30px;">
-<a class="btn" href="{{ server_invite }}" target="_blank">Join Our Community</a>
-</div>
-</div>
-</div>
-</section>
-
-<section id="gallery" class="section-dark">
-<div class="container">
-<h2 class="section-title">Our Gallery</h2>
-<p class="section-subtitle">Screenshots and images from OG BRO SERVER.</p>
-{% if photos %}
-<div class="gallery">
-{% for photo in photos %}
-<img src="{{ url_for('static', filename='images/' + photo) }}" alt="OG BRO SERVER photo" loading="lazy">
-{% endfor %}
-</div>
-{% else %}
-<p class="section-subtitle">Add your photos to static/images to display them here.</p>
-{% endif %}
-</div>
-</section>
-
-<section class="free-service" id="create-server">
-<div class="container">
-<div class="service-box">
-<span class="free-label">100% FREE FOR NOW</span>
-<h2>Create Your Own Discord Server</h2>
-<p>Want to build your own community but don't know how to create or configure a Discord server? Our OG BRO SERVER team can help you!</p>
-<ul class="service-list">
-<li>✓ Help creating your Discord server</li>
-<li>✓ Channels and categories setup</li>
-<li>✓ Roles and permissions setup</li>
-<li>✓ Bot and welcome system setup</li>
-<li>✓ Basic server organization</li>
-</ul>
-<p>Contact our team on OG BRO SERVER and tell us what kind of community you want.</p>
-<div class="hero-buttons">
-<a class="btn btn-free" href="{{ server_invite }}" target="_blank">🛠️ Create My Server — FREE</a>
-<a class="btn btn-outline" href="{{ server_invite }}" target="_blank">Contact Our Team</a>
-</div>
-<p style="margin-top:20px;font-size:13px;">Free service for now. Contact the team to check availability and arrange setup.</p>
-</div>
-</div>
-</section>
-
-<section id="contact" class="contact">
-<div class="container">
-<h2 class="section-title">Contact Us</h2>
-<p>Need help with OGB CORE or want your own Discord server? Join our community and contact the team.</p>
-<a class="btn" href="{{ server_invite }}" target="_blank">Contact OG BRO SERVER</a>
-</div>
-</section>
-
-{% else %}
-
-<section class="dashboard-hero">
-<div class="container">
-<h1>OGB CORE Dashboard</h1>
-<p style="color:#ddd6fe;margin:15px 0 25px;">Welcome to the OGB CORE website dashboard.</p>
-{% if stats %}
-<div class="stats">
-<span class="stat"><span class="dot dot-purple"></span>{{ stats.members }} Members</span>
-{% if stats.online is not none %}
-<span class="stat"><span class="dot"></span>{{ stats.online }} Online</span>
-{% endif %}
-</div>
-{% endif %}
-<a class="btn" href="{{ server_invite }}" target="_blank">Join OG BRO SERVER</a>
-</div>
-</section>
-
-<section>
-<div class="container">
-<h2 class="section-title">Dashboard Overview</h2>
-<p class="section-subtitle">This is a website information dashboard. It is not connected to live Discord bot settings yet.</p>
-<div class="cards">
-<div class="card"><h3>🎵 Music</h3><p>Music features and commands.</p></div>
-<div class="card"><h3>👋 Welcome</h3><p>Welcome system information.</p></div>
-<div class="card"><h3>⭐ XP System</h3><p>Experience and level roles information.</p></div>
-<div class="card"><h3>🛡️ Moderation</h3><p>Moderation tools information.</p></div>
-<div class="card"><h3>🎙️ Voice</h3><p>Voice channel and AFK tools information.</p></div>
-<div class="card"><h3>🛠️ Free Server Setup</h3><p>Our team can help you create a Discord server.</p>
-<a class="btn btn-free" href="{{ server_invite }}" target="_blank">Request FREE Setup</a></div>
-</div>
-<div style="text-align:center;margin-top:35px;"><a class="btn btn-outline" href="/">Back to Home</a></div>
-</div>
-</section>
-
-{% endif %}
 
 <footer>
-<div class="container">
-<p><strong>OG BRO SERVER</strong></p>
-<p>Powered by <strong>OGB CORE</strong></p>
-<p>© 2026 OG BRO SERVER. All rights reserved.</p>
-</div>
+    © 2026 OG BRO SERVER — OGB WEBSITE
+    <br><br>
+    <a href="/dashboard">Private Dashboard</a>
 </footer>
 
 </body>
 </html>
 """
 
-# ==========================================
-# IMAGE FUNCTIONS
-# ==========================================
 
-ALLOWED_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+# ============================================================
+# LOGIN PAGE
+# ============================================================
+
+LOGIN_PAGE = """
+<!DOCTYPE html>
+<html>
+<head>
+    <title>OGB Dashboard Login</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    {{ style|safe }}
+</head>
+<body>
+
+<nav>
+    <a class="logo" href="/">OGB</a>
+    <div class="nav-links">
+        <a href="/">Home</a>
+    </div>
+</nav>
+
+<div class="form-card">
+    <h1>OGB DASHBOARD</h1>
+    <p>Private access for the Owner and Co-founder.</p>
+
+    {% if error %}
+        <div class="error">{{ error }}</div>
+    {% endif %}
+
+    <form method="POST">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+
+        <label>USERNAME</label>
+        <input
+            type="text"
+            name="username"
+            placeholder="Enter your username"
+            required
+            autocomplete="username"
+        >
+
+        <label>PASSWORD</label>
+        <input
+            type="password"
+            name="password"
+            placeholder="Enter your password"
+            required
+            autocomplete="current-password"
+        >
+
+        <button class="btn" type="submit">LOGIN</button>
+    </form>
+</div>
+
+</body>
+</html>
+"""
 
 
-def list_images():
-    IMAGE_DIR.mkdir(parents=True, exist_ok=True)
-    return sorted(
-        f.name
-        for f in IMAGE_DIR.iterdir()
-        if f.is_file() and f.suffix.lower() in ALLOWED_EXTENSIONS
-    )
+# ============================================================
+# PRIVATE DASHBOARD
+# ============================================================
+
+DASHBOARD_PAGE = """
+<!DOCTYPE html>
+<html>
+<head>
+    <title>OGB Private Dashboard</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    {{ style|safe }}
+</head>
+<body>
+
+<nav>
+    <a class="logo" href="/">OGB</a>
+
+    <div class="nav-links">
+        <a href="/">Website</a>
+
+        <form method="POST" action="/dashboard/logout">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button class="btn" type="submit">LOGOUT</button>
+        </form>
+    </div>
+</nav>
+
+<div class="container top-space">
+    <h1 style="font-family:Orbitron;color:#a855f7">
+        OGB PRIVATE DASHBOARD
+    </h1>
+
+    <p style="color:#a69ab8;margin-top:15px">
+        Welcome, {{ user }} — {{ role }}
+    </p>
+
+    <section class="section">
+        <div class="grid">
+
+            <div class="card">
+                <h3>👥 Members</h3>
+                <p>Live Discord member information is not connected yet.</p>
+                <div class="stat">Not connected</div>
+            </div>
+
+            <div class="card">
+                <h3>🤖 OGB CORE</h3>
+                <p>Bot status integration is not connected yet.</p>
+                <div class="stat">Not connected</div>
+            </div>
+
+            <div class="card">
+                <h3>🛡️ Security</h3>
+                <p>Live security event integration is not connected yet.</p>
+                <div class="stat">Not connected</div>
+            </div>
+
+            <div class="card">
+                <h3>🔐 Account</h3>
+                <p>Authenticated dashboard account.</p>
+                <div class="stat">{{ role }}</div>
+            </div>
+
+        </div>
+    </section>
+
+    <div class="card">
+        <h3>Dashboard status</h3>
+        <p>
+            Your private dashboard login is active.
+            Discord live statistics and bot controls
+            will be added in a future integration.
+        </p>
+    </div>
+</div>
+
+<footer>
+    OGB PRIVATE DASHBOARD — Authorized accounts only
+</footer>
+
+</body>
+</html>
+"""
 
 
-def get_photos():
-    # Everything except the banner and the tour screenshots
-    return [
-        n for n in list_images()
-        if not n.lower().startswith(("banner", "tour"))
-    ]
-
-
-def get_tour_photos():
-    return [n for n in list_images() if n.lower().startswith("tour")]
-
-
-def get_banner():
-    for name in ("banner.png", "banner.jpg", "banner.jpeg", "banner.webp"):
-        if (IMAGE_DIR / name).exists():
-            return url_for("static", filename="images/" + name)
-    return None
-
-
-# ==========================================
+# ============================================================
 # ROUTES
-# ==========================================
-
-def common_context():
-    return dict(
-        server_invite=SERVER_INVITE,
-        bot_invite=BOT_INVITE,
-        bot_invite_ok=BOT_INVITE.startswith("http"),
-        stats=get_stats(),
-    )
-
+# ============================================================
 
 @app.route("/")
 def home():
     return render_template_string(
-        HTML,
-        page="home",
-        banner=get_banner(),
-        photos=get_photos(),
-        tour_photos=get_tour_photos(),
-        rules=RULES,
-        roles=ROLES,
-        **common_context(),
+        HOME_PAGE,
+        style=BASE_STYLE,
+        invite=SERVER_INVITE,
+        bot_invite=BOT_INVITE,
+    )
+
+
+@app.route("/dashboard/login", methods=["GET", "POST"])
+def dashboard_login():
+    error = None
+    ip = get_client_ip()
+
+    if session.get("dashboard_user"):
+        return redirect(url_for("dashboard"))
+
+    if request.method == "POST":
+        if is_rate_limited(ip):
+            error = "Too many failed attempts. Try again in 5 minutes."
+        else:
+            check_csrf()
+
+            username = request.form.get("username", "").strip().lower()
+            password = request.form.get("password", "")
+
+            account = ACCOUNTS.get(username)
+
+            if (
+                account
+                and account["password_hash"]
+                and check_password_hash(account["password_hash"], password)
+            ):
+                session.clear()
+                session.permanent = True
+                session["dashboard_user"] = account["display"]
+                session["dashboard_role"] = account["role"]
+                session["csrf_token"] = secrets.token_urlsafe(32)
+
+                LOGIN_ATTEMPTS.pop(ip, None)
+
+                return redirect(url_for("dashboard"))
+
+            record_failed_login(ip)
+            error = "Incorrect username or password."
+
+    return render_template_string(
+        LOGIN_PAGE,
+        style=BASE_STYLE,
+        error=error,
+        csrf_token=get_csrf_token(),
     )
 
 
 @app.route("/dashboard")
+@dashboard_required
 def dashboard():
     return render_template_string(
-        HTML,
-        page="dashboard",
-        banner=None,
-        photos=[],
-        tour_photos=[],
-        rules=RULES,
-        roles=ROLES,
-        **common_context(),
+        DASHBOARD_PAGE,
+        style=BASE_STYLE,
+        user=session.get("dashboard_user"),
+        role=session.get("dashboard_role"),
+        csrf_token=get_csrf_token(),
     )
 
+
+@app.route("/dashboard/logout", methods=["POST"])
+@dashboard_required
+def dashboard_logout():
+    check_csrf()
+    session.clear()
+
+    return redirect(url_for("dashboard_login"))
+
+
+@app.route("/health")
+def health():
+    return {"status": "ok", "website": WEBSITE_NAME}, 200
+
+
+@app.route("/robots.txt")
+def robots():
+    return "User-agent: *\nAllow: /\nDisallow: /dashboard\n", 200, {
+        "Content-Type": "text/plain"
+    }
+
+
+# ============================================================
+# ERROR PAGES
+# ============================================================
+
+@app.errorhandler(403)
+def forbidden(error):
+    return "Access denied.", 403
+
+
+@app.errorhandler(404)
+def not_found(error):
+    return "Page not found.", 404
+
+
+# ============================================================
+# LOCAL START
+# ============================================================
 
 if __name__ == "__main__":
-    # Set FLASK_DEBUG=1 only while testing on your own device
-    app.run(
-        host="0.0.0.0",
-        port=int(os.environ.get("PORT", 5000)),
-        debug=os.environ.get("FLASK_DEBUG") == "1",
-    )
+    port = int(os.getenv("PORT", "5000"))
+    app.run(host="0.0.0.0", port=port, debug=False)
